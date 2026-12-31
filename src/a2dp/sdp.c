@@ -12,6 +12,12 @@
 
 #define RECORD_HANDLE   0x00010001u
 
+#define SDP_MIN_MTU       48    /* L2CAP minimum MTU on ACL-U (Core Vol 3, Part A, 5.1) */
+#define PDU_HDR_LEN       5     /* PDU ID, TransactionID, ParameterLength */
+#define CONT_LEN          2     /* bytes after the ContinuationState count: a 16-bit offset */
+#define ERR_SYNTAX        0x03  /* ErrorCode: Invalid request syntax */
+#define ERR_CONTINUATION  0x05  /* ErrorCode: Invalid Continuation State */
+
 /* The record's attributes in ascending id order, each value already encoded as a data element */
 typedef struct {
     uint16_t id;
@@ -142,7 +148,7 @@ static int pdu(uint8_t *out, int id, const uint8_t *tid, int plen)
     out[2] = tid[1];
     out[3] = (uint8_t)(plen >> 8);
     out[4] = (uint8_t)plen;
-    return 5 + plen;
+    return PDU_HDR_LEN + plen;
 }
 
 static int error_rsp(uint8_t *out, const uint8_t *tid, int code)
@@ -152,22 +158,53 @@ static int error_rsp(uint8_t *out, const uint8_t *tid, int code)
     return pdu(out, PDU_ERROR, tid, 2);
 }
 
+/* A ServiceAttribute or ServiceSearchAttribute response (Core Vol 3, Part B, 4.6 and 4.7). Each part
+ * fits the MTU and carries at most MaximumAttributeByteCount (limit) bytes of attribute data.
+ * ContinuationState is a count N and N bytes: N = 0 starts a request and ends a response. Ours holds
+ * the offset of the next byte, as the attribute data is rebuilt the same for each request. */
+static int attr_rsp(uint8_t *out, int max, int id, const uint8_t *tid, const uint8_t *data, int total,
+                    int limit, const uint8_t *cont, int cont_len)
+{
+    int off = 0;
+    if (cont_len < 1 || 1 + cont[0] > cont_len) return error_rsp(out, tid, ERR_SYNTAX);
+    if (cont[0] == CONT_LEN) off = cont[1] << 8 | cont[2];
+    else if (cont[0] != 0) return error_rsp(out, tid, ERR_CONTINUATION);
+    if (off > total) return error_rsp(out, tid, ERR_CONTINUATION);
+    int room = max - PDU_HDR_LEN - 2 - (1 + CONT_LEN);     /* header, byte count, continuation */
+    if (room > limit) room = limit;
+    if (room < 1) return error_rsp(out, tid, ERR_SYNTAX);
+    int n = total - off < room ? total - off : room;
+    out[5] = (uint8_t)(n >> 8);
+    out[6] = (uint8_t)n;
+    memcpy(out + 7, data + off, (size_t)n);
+    int end = 7 + n;
+    if (off + n < total) {
+        out[end++] = CONT_LEN;
+        out[end++] = (uint8_t)((off + n) >> 8);
+        out[end++] = (uint8_t)(off + n);
+    } else {
+        out[end++] = 0;
+    }
+    return pdu(out, id, tid, end - PDU_HDR_LEN);
+}
+
 int sdp_answer(const uint8_t *req, int len, uint8_t *out, int max)
 {
-    if (len < 5 || max < 64) return 0;
+    /* a peer may set an L2CAP MTU as low as SDP_MIN_MTU, and still expects an answer */
+    if (len < PDU_HDR_LEN || max < SDP_MIN_MTU) return 0;
     const uint8_t *tid = req + 1;
     int plen = req[3] << 8 | req[4];
-    const uint8_t *p = req + 5;
-    if (plen > len - 5) return error_rsp(out, tid, 0x04);   /* invalid PDU size */
+    const uint8_t *p = req + PDU_HDR_LEN;
+    if (plen > len - PDU_HDR_LEN) return error_rsp(out, tid, 0x04);   /* invalid PDU size */
 
     int blen, used;
     const uint8_t *pat, *ids;
     switch (req[0]) {
     case PDU_SEARCH_REQ: {
         pat = sequence(p, plen, &blen, &used);
-        if (!pat) return error_rsp(out, tid, 0x03);
+        if (!pat) return error_rsp(out, tid, ERR_SYNTAX);
         int hit = pattern_matches(pat, blen);
-        uint8_t *q = out + 5;
+        uint8_t *q = out + PDU_HDR_LEN;
         q[0] = 0; q[1] = (uint8_t)hit;          /* total */
         q[2] = 0; q[3] = (uint8_t)hit;          /* in this answer */
         int n = 4;
@@ -181,40 +218,35 @@ int sdp_answer(const uint8_t *req, int len, uint8_t *out, int max)
         return pdu(out, PDU_SEARCH_RSP, tid, n);
     }
     case PDU_ATTR_REQ: {
-        if (plen < 6) return error_rsp(out, tid, 0x03);
+        if (plen < 6) return error_rsp(out, tid, ERR_SYNTAX);
         uint32_t handle = (uint32_t)p[0] << 24 | (uint32_t)p[1] << 16 | (uint32_t)p[2] << 8 | p[3];
         if (handle != RECORD_HANDLE) return error_rsp(out, tid, 0x02);   /* invalid record handle */
         ids = sequence(p + 6, plen - 6, &blen, &used);
-        if (!ids) return error_rsp(out, tid, 0x03);
-        int n = attr_list(ids, blen, out + 7, max - 8);
-        if (n < 0) return error_rsp(out, tid, 0x03);
-        out[5] = (uint8_t)(n >> 8);
-        out[6] = (uint8_t)n;
-        out[7 + n] = 0;
-        return pdu(out, PDU_ATTR_RSP, tid, 2 + n + 1);
+        if (!ids) return error_rsp(out, tid, ERR_SYNTAX);
+        uint8_t all[260];
+        int n = attr_list(ids, blen, all, (int)sizeof(all));
+        if (n < 0) return error_rsp(out, tid, ERR_SYNTAX);
+        return attr_rsp(out, max, PDU_ATTR_RSP, tid, all, n, p[4] << 8 | p[5],
+                        p + 6 + used, plen - 6 - used);
     }
     case PDU_SATTR_REQ: {
         pat = sequence(p, plen, &blen, &used);
-        if (!pat || plen < used + 2) return error_rsp(out, tid, 0x03);
+        if (!pat || plen < used + 2) return error_rsp(out, tid, ERR_SYNTAX);
         int hit = pattern_matches(pat, blen);
+        int limit = p[used] << 8 | p[used + 1];
         int off = used + 2;                     /* after the maximum byte count */
         int ilen, iused;
         ids = sequence(p + off, plen - off, &ilen, &iused);
-        if (!ids) return error_rsp(out, tid, 0x03);
-        uint8_t one[260];
-        int n = hit ? attr_list(ids, ilen, one, (int)sizeof(one)) : 0;
-        if (n < 0 || 2 + 2 + n + 1 + 5 > max) return error_rsp(out, tid, 0x03);
-        uint8_t *q = out + 5;
-        int lists = 2 + n;                      /* the outer sequence holds every matching record */
-        q[0] = (uint8_t)(lists >> 8);
-        q[1] = (uint8_t)lists;
-        q[2] = 0x35;
-        q[3] = (uint8_t)n;
-        memcpy(q + 4, one, (size_t)n);
-        q[4 + n] = 0;
-        return pdu(out, PDU_SATTR_RSP, tid, 2 + lists + 1);
+        if (!ids) return error_rsp(out, tid, ERR_SYNTAX);
+        uint8_t all[262];
+        int n = hit ? attr_list(ids, ilen, all + 2, 255) : 0;
+        if (n < 0) return error_rsp(out, tid, ERR_SYNTAX);
+        all[0] = 0x35;                          /* the outer sequence holds every matching record */
+        all[1] = (uint8_t)n;
+        return attr_rsp(out, max, PDU_SATTR_RSP, tid, all, n + 2, limit,
+                        p + off + iused, plen - off - iused);
     }
     default:
-        return error_rsp(out, tid, 0x03);
+        return error_rsp(out, tid, ERR_SYNTAX);
     }
 }

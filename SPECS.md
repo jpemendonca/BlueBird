@@ -41,7 +41,7 @@ One link, one sink.
 - L2CAP: basic mode only, MTU 1024 asked. Information requests are answered (fixed channels: signaling). PSMs other than AVDTP and SDP are refused (AVRCP, RFCOMM).
 - AVDTP: BlueBird is initiator or acceptor, whichever side starts first. As initiator: Discover, Get Capabilities of each free audio sink, Set Configuration (SBC), Open, the media channel, Start. As acceptor it answers every signal for its one SBC source end point. A Set Configuration refused at bitpool above 35 is tried again at 35. Suspend from the sink: Start again after 2.5 s. Close or Abort: set up again after 2 s.
 - SBC choice: 48 kHz before 44.1 kHz, joint stereo, 16 blocks, 8 subbands, loudness, bitpool up to 53. A sink with 16 or 32 kHz only is refused.
-- SDP: one record, an A2DP 1.3 audio source on AVDTP 1.3.
+- SDP: one record, an A2DP 1.3 audio source on AVDTP 1.3. ServiceAttribute and ServiceSearchAttribute responses respect the sink's L2CAP MTU (48 bytes or more) and MaximumAttributeByteCount; longer ones are split using ContinuationState.
 - ACL: fragments never exceed the adapter's buffer size, and never more are in flight than its buffer count. Signaling waits in a queue; a media packet without room is dropped. Three seconds without a Number Of Completed Packets event frees the buffers.
 
 ## 4. The stream (`src/audio/`)
